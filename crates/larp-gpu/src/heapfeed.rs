@@ -195,6 +195,9 @@ pub(crate) struct Queued {
     /// Upload memory left free before `offset` in its piece, for a range
     /// that comes just below this one to join it there ([`Feed::join`]).
     pub(crate) head: u64,
+    /// Upload memory left free after `offset + len` in its piece, for a
+    /// range that comes just after this one to join it there.
+    pub(crate) tail: u64,
 }
 
 /// The card buffer and what it is of.
@@ -342,7 +345,8 @@ impl Feed {
             Some(gap) if !checking && len <= JOIN_HEAD_FOR => gap * JOIN_HEAD_GAPS,
             _ => 0,
         };
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len + head, made)?;
+        let tail = head;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len + head + tail, made)?;
         // SAFETY: inside the piece, `len + head` bytes.
         let (offset, data) = (offset + head, unsafe { data.add(head as usize) });
         // With the check: taken into the model, and from there into the
@@ -354,12 +358,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head, tail });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head });
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head, tail });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -367,134 +371,134 @@ impl Feed {
 
 impl Feed {
     /// With `LARP_FEED_JOIN` ([`join_gap`]): title bytes `[from, to)` of the
-    /// heap joined to the copy queued last, where they begin at most the gap
-    /// after its end on the card buffer's side and its upload memory can
-    /// grow in place ([`Staging::extend`]). The gap's bytes go up with them,
+    /// heap joined to one of the last [`JOIN_BACK`] copies queued, where they
+    /// lie within the gap of it on the card buffer's side and its upload
+    /// memory has room ([`Feed::join_to`]). The gap's bytes go up with them,
     /// as title memory holds them now: on the console a CPU cache line can be
     /// written back at any moment, so a title never leaves bytes the card
     /// still reads in a state it would mind the card seeing; and the card's
     /// own ranges ([`cards_own`]), which title memory does not hold, are never
     /// in a gap. Copies were ~0.65 us of the submitting thread each, ~9,500
-    /// a frame on a 4+4-core laptop, 70% of them within 256 bytes of the one
-    /// before. Whether it joined.
+    /// a frame on a 4+4-core laptop, 70% of them within 256 bytes of another
+    /// once sorted, while the recording threads' announcements come
+    /// interleaved: the copy queued last was mostly too far. A copy queued
+    /// before others is joined only while none of those others overlaps the
+    /// range: they go up after it, and their bytes are older. Whether it
+    /// joined.
     fn join(&mut self, start: usize, from: usize, to: usize) -> bool {
         let Some(most) = join_gap() else { return false };
         #[cfg(feature = "diagnostics")]
         if self.model.is_some() {
             return false;
         }
-        let Some(last) = self.queued.last_mut() else {
+        let n = self.queued.len();
+        if n == 0 {
             miss(Miss::Nothing);
             return false;
-        };
-        let Some(arena) = last.arena else {
-            miss(Miss::OwnBuffer);
-            return false;
-        };
-        let end = last.at + last.len;
+        }
         let (rel, rel_to) = ((from - start) as u64, (to - start) as u64);
-        if rel < last.at {
-            return self.join_below(start, from, to);
+        let mut first_miss = None;
+        for j in (n.saturating_sub(JOIN_BACK)..n).rev() {
+            match self.join_to(j, start, rel, rel_to, most) {
+                Ok(()) => {
+                    if j + 1 < n {
+                        JOINED[4].fetch_add(1, Ordering::Relaxed);
+                    }
+                    return true;
+                }
+                Err(why) => {
+                    first_miss.get_or_insert(why);
+                    let c = &self.queued[j];
+                    if c.at < rel_to && rel < c.at + c.len {
+                        break;
+                    }
+                }
+            }
         }
-        if rel > end + most {
-            miss(Miss::Far);
-            return false;
+        if let Some(why) = first_miss {
+            miss(why);
         }
-        let gap_from = start + end as usize;
-        if rel > end && outside(gap_from, from, &self.cards_own) != [(gap_from, from)] {
-            miss(Miss::CardsOwn);
-            return false;
+        false
+    }
+
+    /// [`Feed::join`] into queued copy `j`, for heap bytes `[rel, rel_to)`:
+    /// below it in the room left below its upload memory, past its end in
+    /// the room left after it (or, the arena's last piece, by growing it),
+    /// and what lies inside it written over it, newer; the gaps between with
+    /// title bytes. Nothing is changed when it is refused.
+    fn join_to(&mut self, j: usize, start: usize, rel: u64, rel_to: u64, most: u64) -> Result<(), Miss> {
+        let c = &self.queued[j];
+        let Some(arena) = c.arena else { return Err(Miss::OwnBuffer) };
+        let (at, end) = (c.at, c.at + c.len);
+        if rel > end + most || rel_to + most < at {
+            return Err(Miss::Far);
         }
-        if rel_to > end {
-            let extra = rel_to - end;
-            let Some(data) = self.staging.extend(arena, last.offset + last.len, extra) else {
-                miss(Miss::NotGrowable);
-                return false;
-            };
-            take(gap_from, data, extra as usize);
+        let below = at.saturating_sub(rel);
+        if below > c.head {
+            return Err(Miss::Before);
         }
-        // What lies inside the last copy: its bytes in upload memory written
-        // again with these, newer. The two copies were to go up one after the
-        // other in the same send, so the card ends with the same bytes.
-        if rel < end {
-            let over = (rel_to.min(end) - rel) as usize;
-            let Some(data) = self.staging.data_at(arena, last.offset + (rel - last.at), over as u64) else {
-                miss(Miss::NotGrowable);
-                return false;
-            };
-            take(from, data, over);
+        // The gaps: title bytes that are not the card's own.
+        for (gap_from, gap_to) in [(end, rel), (rel_to, at)] {
+            if gap_from < gap_to {
+                let (a, b) = (start + gap_from as usize, start + gap_to as usize);
+                if outside(a, b, &self.cards_own) != [(a, b)] {
+                    return Err(Miss::CardsOwn);
+                }
+            }
+        }
+        let below_data = match below {
+            0 => None,
+            _ => Some(self.staging.data_at(arena, c.offset - below, below).ok_or(Miss::NotGrowable)?),
+        };
+        let extra = rel_to.saturating_sub(end);
+        let c = &mut self.queued[j];
+        let tail_data = match extra {
+            0 => None,
+            _ => {
+                if extra > c.tail {
+                    self.staging.extend(arena, c.offset + c.len + c.tail, extra - c.tail).ok_or(Miss::NotGrowable)?;
+                    c.tail = extra;
+                }
+                let data = self.staging.data_at(arena, c.offset + c.len, extra).ok_or(Miss::NotGrowable)?;
+                c.tail -= extra;
+                Some(data)
+            }
+        };
+        if let Some(data) = tail_data {
+            take(start + end as usize, data, extra as usize);
+        }
+        if let Some(data) = below_data {
+            take(start + rel as usize, data, below as usize);
+        }
+        // Inside the copy: newer bytes over what it holds. The two were to go
+        // up one after the other with nothing between that overlaps.
+        let (lo, hi) = (rel.max(at), rel_to.min(end));
+        if lo < hi {
+            if let Some(data) = self.staging.data_at(arena, c.offset + (lo - at), hi - lo) {
+                take(start + lo as usize, data, (hi - lo) as usize);
+            }
+        }
+        if below > 0 {
+            JOINED[3].fetch_add(1, Ordering::Relaxed);
+        } else if rel < end {
             JOINED[2].fetch_add(1, Ordering::Relaxed);
         } else {
             JOINED[0].fetch_add(1, Ordering::Relaxed);
             JOINED[1].fetch_add(rel - end, Ordering::Relaxed);
         }
-        last.len = last.len.max(rel_to - last.at);
-        true
+        c.offset -= below;
+        c.head -= below;
+        c.at = at.min(rel);
+        c.len = end.max(rel_to) - c.at;
+        Ok(())
     }
 }
 
-impl Feed {
-    /// [`Feed::join`] for a range that begins below the copy queued last:
-    /// written into the room left below that copy's upload memory, down from
-    /// its start (with the gap's bytes between, as in [`Feed::join`]); what
-    /// lies inside the copy written into it, and what lies past its end
-    /// grown on. Ranges the title announces one below the other (most of a
-    /// session's that did not join after) go up as one copy.
-    fn join_below(&mut self, start: usize, from: usize, to: usize) -> bool {
-        let Some(most) = join_gap() else { return false };
-        let Some(last) = self.queued.last_mut() else { return false };
-        let Some(arena) = last.arena else { return false };
-        let end = last.at + last.len;
-        let (rel, rel_to) = ((from - start) as u64, (to - start) as u64);
-        let below = last.at - rel;
-        if rel_to + most < last.at {
-            miss(Miss::Far);
-            return false;
-        }
-        if below > last.head {
-            miss(Miss::Before);
-            return false;
-        }
-        // The gap between the range's end and the copy's start: title bytes
-        // that are not the card's own.
-        let (gap_from, gap_to) = (start + rel_to as usize, start + last.at as usize);
-        if gap_from < gap_to && outside(gap_from, gap_to, &self.cards_own) != [(gap_from, gap_to)] {
-            miss(Miss::CardsOwn);
-            return false;
-        }
-        if rel_to > end {
-            let Some(data) = self.staging.extend(arena, last.offset + last.len, rel_to - end) else {
-                miss(Miss::NotGrowable);
-                return false;
-            };
-            take(start + end as usize, data, (rel_to - end) as usize);
-        }
-        // Below the copy: the range's bytes and the gap's, `[rel, last.at)`.
-        let Some(data) = self.staging.data_at(arena, last.offset - below, below) else {
-            miss(Miss::NotGrowable);
-            return false;
-        };
-        take(from, data, below as usize);
-        // Inside the copy: newer bytes over what it holds.
-        if rel_to > last.at {
-            let over = (rel_to.min(end) - last.at) as usize;
-            if over > 0 {
-                if let Some(data) = self.staging.data_at(arena, last.offset, over as u64) {
-                    take(start + last.at as usize, data, over);
-                }
-            }
-        }
-        last.offset -= below;
-        last.head -= below;
-        last.len = end.max(rel_to) - rel;
-        last.at = rel;
-        JOINED[3].fetch_add(1, Ordering::Relaxed);
-        true
-    }
-}
+/// How many of the copies queued last a range may join ([`Feed::join`]).
+const JOIN_BACK: usize = 16;
 
-/// How small a range is for its piece to keep room below it, and that room
-/// in gaps ([`Feed::join_below`]): with a gap of 256, 1 KB.
+/// How small a range is for its piece to keep room below and after it, and
+/// that room in gaps on each side ([`Feed::join_to`]): with a gap of 256, 1 KB.
 const JOIN_HEAD_FOR: u64 = 4096;
 const JOIN_HEAD_GAPS: u64 = 4;
 
@@ -547,13 +551,14 @@ fn parse_join_gap(value: Option<&str>) -> Option<u64> {
     value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).map(|n| n.min(4096))
 }
 
-/// Ranges joined to the copy before them after its end ([`Feed::join`]),
-/// the gap bytes that went up with them, ranges that began inside it, and
-/// ranges joined below it ([`Feed::join_below`]), since the start.
-static JOINED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Ranges joined to a copy queued before them after its end ([`Feed::join`]),
+/// the gap bytes that went up with them, ranges that began inside it, ranges
+/// joined below it, and of all these those joined to a copy other than the
+/// one queued last, since the start.
+static JOINED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`JOINED`], for the copy queue's measured line (`LARP_COPY_STATS`).
-pub(crate) fn joined() -> [u64; 4] {
+pub(crate) fn joined() -> [u64; 5] {
     JOINED.each_ref().map(|j| j.load(Ordering::Relaxed))
 }
 

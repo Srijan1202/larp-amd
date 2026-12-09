@@ -616,7 +616,7 @@ fn copy_stats_line(frames: f64) {
         "copy queue per frame (LARP_COPY_STATS): {:.1} batched sends, {:.0} copies asked, {:.0} CopyBufferRegion calls, \
          {:.0} within 256 B of the one before on the destination, {:.2} MB; {:.2} ms recording, {:.2} ms Close, \
          {:.2} ms ExecuteCommandLists; fed-heap ranges since the start (LARP_FEED_JOIN): joined after {} ({} KB of gaps), \
-         written into {}, joined below {}; not joined: nothing before {}, own buffer {}, before it {}, too far {}, card's own {}, \
+         written into {}, joined below {}, of these to a copy before the last {}; not joined: nothing before {}, own buffer {}, before it {}, too far {}, card's own {}, \
          not growable {}",
         f(c[0]),
         f(c[1]),
@@ -630,6 +630,7 @@ fn copy_stats_line(frames: f64) {
         joined[1] / 1024,
         joined[2],
         joined[3],
+        joined[4],
         misses[0],
         misses[1],
         misses[2],
