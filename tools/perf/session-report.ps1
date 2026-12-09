@@ -28,6 +28,8 @@ $ansi = [regex]'\x1b\[[0-9;]*m'
 $frameRx = [regex]'^(?<t>\S+)\s+INFO larp_gpu::host: (?<fps>[0-9.]+) fps, (?<ms>[0-9.]+) ms/frame \((?<prep>[0-9.]+) ms preparing.*?; (?<gpu>[0-9.]+) ms on the GPU.*?\), (?<draws>\d+) draws/frame; dropped per frame: (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)'
 $switchRx = [regex]'\((LARP_[A-Z0-9_]+)(=[^)]*)?\)|(LARP_[A-Z0-9_]+) is on|LARP_[A-Z0-9_]+=[^\s;,)]+'
 
+$fgRx = [regex]'frame generation \S+ \d+x: per second (?<title>[0-9.]+) of the title.s frames, (?<shown>[0-9.]+) presented by it \((?<gen>[0-9.]+) generated'
+$shown = New-Object System.Collections.Generic.List[double]
 $frames = New-Object System.Collections.Generic.List[object]
 $switches = New-Object 'System.Collections.Generic.SortedDictionary[string,string]'
 $holdStart = $null; $holdEnd = $null; $first = $null; $last = $null; $build = ''
@@ -36,6 +38,8 @@ foreach ($raw in [System.IO.File]::ReadLines($Log)) {
     $line = $ansi.Replace($raw, '')
     if (-not $build -and $line.StartsWith('build ')) { $build = $line.Substring(5).Trim() }
     $m = $frameRx.Match($line)
+    $g = $fgRx.Match($line)
+    if ($g.Success -and [double]$g.Groups['gen'].Value -gt 1) { $shown.Add([double]$g.Groups['shown'].Value) }
     if ($m.Success) {
         $t = [datetime]::Parse($m.Groups['t'].Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
         if (-not $first) { $first = $t }
@@ -92,6 +96,7 @@ $row = [pscustomobject]@{
     frame_ms_mean    = & $avg $world 'ms'
     preparing_ms     = & $avg $world 'prep'
     gpu_wait_ms      = & $avg $world 'gpu'
+    shown_fps_median = Get-Pct ([double[]]@($shown | Sort-Object)) 0.5
     draws_mean       = if ($world.Count) { [int](& $avg $world 'draws') } else { 0 }
     pipeline_hold_s  = if ($holdStart -and $holdEnd) { [int]($holdEnd - $holdStart).TotalSeconds } else { 0 }
     session_minutes  = if ($first) { [math]::Round(($last - $first).TotalMinutes, 1) } else { 0 }
@@ -102,11 +107,20 @@ $row = [pscustomobject]@{
 "log       $Log ($($row.log_time))"
 "world     $($row.world_samples) samples of 5 s ($($row.world_minutes) min at >= $MinDraws draws/frame) of $($row.session_minutes) min"
 "fps       median $($row.fps_median)  p10 $($row.fps_p10)  p90 $($row.fps_p90)  mean $($row.fps_mean)"
+if ($shown.Count) { "shown     median $($row.shown_fps_median) fps on screen with frame generation ($($shown.Count) samples)" }
 "frame     $($row.frame_ms_mean) ms: $($row.preparing_ms) ms preparing submissions, $($row.gpu_wait_ms) ms waiting on the GPU, $($row.draws_mean) draws"
 "start     held $($row.pipeline_hold_s) s for pipelines"
 "switches  $($row.switches)"
 
 if ($Csv) {
+    if (Test-Path -LiteralPath $Csv) {
+        # A file written before a column was added: rewrite it with the column, empty for old rows.
+        $old = @(Import-Csv -LiteralPath $Csv)
+        $names = $row.PSObject.Properties.Name
+        if ($old.Count -and ($names | Where-Object { $old[0].PSObject.Properties.Name -notcontains $_ })) {
+            $old | Select-Object -Property $names | Export-Csv -LiteralPath $Csv -NoTypeInformation -Encoding UTF8
+        }
+    }
     $row | Export-Csv -LiteralPath $Csv -Append -NoTypeInformation -Encoding UTF8
     "appended to $Csv"
 }

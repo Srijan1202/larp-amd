@@ -166,6 +166,19 @@ Build: `cargo build --release -p larp --features tracy --target-dir target-tracy
 | 12 | Reflex off | F10 → Picture → NVIDIA Reflex off | Measured by the 3050 8 GB fork to cut p95 spikes when CPU-bound |
 | 13 | A build for this CPU | `RUSTFLAGS="-C target-cpu=native" cargo build --release -p larp --target-dir target-native` | A few % of CPU at most; the cache key is unchanged |
 
+### Results of changes 6, 11–13 (2026-12-10)
+
+| Session | fps median | p10 | Mean | Frame ms | Shown on screen | Kept? |
+|---|---|---|---|---|---|---|
+| Reflex on (earlier best) | 14.3 | 10.7 | 14.1 | 72.9 | — | — |
+| `LARP_DSTORAGE_PRIORITY=-1` | 14.4 | 10.3 | 14.6 | 71.8 | — | yes (even; no loading cost seen) |
+| + Reflex off | 14.4 | **11.8** | **15.3** | **68.7** | — | **yes** (better lows, as the 3050 8 GB fork found) |
+| + DLSS frame generation 2x | 11.9 | 10.8 | 13.3 | 78.9 | ~24 | **yes**, for exploring and driving (title −2.5 fps: present ~3 ms more of CPU) |
+| + `target-cpu=native` build | 12.5 | 10.7 | 13.1 | 78.8 | **24.7** (p10 21, p90 32) | yes (even; 17% more draws in that session) |
+
+- **Settings and builds are exhausted.** What is left for real fps is code on the submission thread (~24 ms a frame) and RAM.
+- **Frame generation** gets the shown rate to the 25–30 target band on average. The controls still respond at the title's ~12 fps.
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
