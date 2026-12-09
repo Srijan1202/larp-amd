@@ -102,6 +102,21 @@ Done so far on this branch:
 
 Suggested order: 2 (driver cache size) → 1 (pipeline hold) → 4 (sleep cap on vs off) → 3 (cores) → 5 (textures).
 
+## Results of the Tier 1 tests (2026-12-09/10)
+
+| Session | fps median | p10 | Preparing ms | Start hold | Kept? |
+|---|---|---|---|---|---|
+| Baseline (`free`, hold `all`, sleep cap on) | 14.3 | 11.4 | 14.3 | 964 s | — |
+| NVIDIA cache 10 GB + `pipeline_hold = drawn` | 13.8 | 10.8 | 12.4 | 322 s | **yes** (start ~3× faster) |
+| Sleep cap off | 13.2 | 10.8 | 16.5 | 268 s | no |
+| Sleep cap on | 14.3 | 10.7 | 15.4 | 311 s | **yes** (+~1 fps, near noise) |
+| `cpu_cores = fast` | 12.4 | 10.5 | 19.8 | 250 s | no (−~2 fps) |
+| `texture_detail` 2 levels down | 13.0 | 9.9 | 17.9 | 335 s | no (CPU-bound; no gain) |
+
+- **Kept:** `cpu_cores = free`, `pipeline_hold = drawn`, the sleep cap on, `texture_detail` 1 level down.
+- **Cores:** binding the title to the 4 performance cores costs ~5 ms of submission preparing a frame. The 8 recording threads need the efficiency cores too.
+- **Overall:** every setting moved fps by about ±1, so what is left is Tier 2 (RAM) and Tier 3 (code).
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
