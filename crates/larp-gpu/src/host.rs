@@ -611,10 +611,13 @@ fn copy_stats_line(frames: f64) {
         return;
     }
     let f = |v: u64| v as f64 / frames;
+    let (joined, misses) = (crate::heapfeed::joined(), crate::heapfeed::join_misses());
     tracing::info!(
         "copy queue per frame (LARP_COPY_STATS): {:.1} batched sends, {:.0} copies asked, {:.0} CopyBufferRegion calls, \
          {:.0} within 256 B of the one before on the destination, {:.2} MB; {:.2} ms recording, {:.2} ms Close, \
-         {:.2} ms ExecuteCommandLists; fed-heap ranges joined since the start {} ({} KB of gaps, LARP_FEED_JOIN)",
+         {:.2} ms ExecuteCommandLists; fed-heap ranges since the start (LARP_FEED_JOIN): joined after {} ({} KB of gaps), \
+         written into {}; not joined: nothing before {}, own buffer {}, before it {}, too far {}, card's own {}, \
+         not growable {}",
         f(c[0]),
         f(c[1]),
         f(c[2]),
@@ -623,8 +626,15 @@ fn copy_stats_line(frames: f64) {
         f(c[5]) / 1e6,
         f(c[6]) / 1e6,
         f(c[7]) / 1e6,
-        crate::heapfeed::joined()[0],
-        crate::heapfeed::joined()[1] / 1024,
+        joined[0],
+        joined[1] / 1024,
+        joined[2],
+        misses[0],
+        misses[1],
+        misses[2],
+        misses[3],
+        misses[4],
+        misses[5],
     );
 }
 

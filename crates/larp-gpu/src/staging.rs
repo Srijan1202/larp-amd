@@ -185,6 +185,18 @@ impl Staging {
         Some(unsafe { a.data.add(end as usize) })
     }
 
+    /// The place of bytes `[offset, offset + len)` of arena `arena`, inside
+    /// what has been cut from it; `None` past that. For a user that writes a
+    /// piece it cut, not yet taken, again (`crate::heapfeed`).
+    pub(crate) fn data_at(&self, arena: usize, offset: u64, len: u64) -> Option<*mut u8> {
+        let a = self.arenas.get(arena)?;
+        if offset.checked_add(len)? > a.used {
+            return None;
+        }
+        // SAFETY: inside the arena's mapping (below `used`).
+        Some(unsafe { a.data.add(offset as usize) })
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
