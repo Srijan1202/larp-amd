@@ -476,6 +476,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
+        #[cfg(not(feature = "diagnostics"))]
+        if store::stats_on() {
+            larp_gpu::on_report(store::report_line);
+        }
     });
     Some(scheduler)
 }

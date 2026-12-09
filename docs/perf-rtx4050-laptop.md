@@ -179,6 +179,26 @@ Build: `cargo build --release -p larp --features tracy --target-dir target-tracy
 - **Settings and builds are exhausted.** What is left for real fps is code on the submission thread (~24 ms a frame) and RAM.
 - **Frame generation** gets the shown rate to the 25–30 target band on average. The controls still respond at the title's ~12 fps.
 
+### Joining the fed heap's copies (`LARP_FEED_JOIN=256`, 2026-12-10)
+
+`LARP_COPY_STATS=1` measured the copy queue: ~9,500 `CopyBufferRegion` calls a frame at ~0.65 µs each, nearly all small fed-heap ranges. The join takes a range into an earlier queued copy when it lies within 256 bytes of it, gap bytes included.
+
+| Session | What joins | Copy calls a frame | Recording | fps median | Shown | Preparing | Draws |
+|---|---|---|---|---|---|---|---|
+| native build | nothing | ~9,500 | ~5.7 ms | 12.5 | 24.7 | 19.5 ms | 6,798 |
+| feed join 256 | after the last copy | — | — | 13.1 | 26.0 | 16.5 ms | 6,231 |
+| feed join v2 | + inside the last copy | ~6,900 | ~4.3 ms | 10.9 | 22.4 | 20.7 ms | 8,368 |
+| feed join v3 | + below the last copy | ~6,900 | ~4.1 ms | 11.6 | 22.3 | 19.6 ms | 8,156 |
+| feed join v4 | any of the last 16 copies | **~2,750** | **~1.75 ms** | 11.1–11.8 | 21.6–22.3 | 18.4–19.0 ms | 7,550 |
+
+- **The calls fell by about 70%**, and the submission thread's recording by about 4 ms a frame.
+- **fps barely moved.** The copy recording is no longer on the critical path; the CPU as a whole is (8 recording threads, the submission thread and 12 DirectStorage workers on 12 logical cores).
+- No visual problems were reported with any join version.
+
+### Next: DirectStorage's zlib in the decoded-result store
+
+The store kept only BCPack results. `LARP_DSTORAGE_CACHE_ZLIB=1` stores zlib-only results of 64 KiB and up as well, so a second read of the same request is a file read and a CRC check, not an inflate. `LARP_DSTORAGE_STATS=1` prints the store's hits and misses at info in release builds. The cap is set to 40 GB (`LARP_DSTORAGE_CACHE_GB`); the default of 256 GB is more than the laptop's free disk.
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.

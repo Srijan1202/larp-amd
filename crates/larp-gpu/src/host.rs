@@ -1833,7 +1833,8 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// manager's update), in the order they were added.
 static ON_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
-/// Adds to what the runtime prints with each diagnostics report.
+/// Adds to what the runtime prints with each report (diagnostics builds,
+/// and release builds where a switch asks).
 pub fn on_report(report: fn()) {
     ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
@@ -13469,13 +13470,15 @@ impl Meter {
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
+            // Release builds register only what a switch asks for
+            // (`LARP_DSTORAGE_STATS`).
+            let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for report in reports {
+                report();
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                for report in reports {
-                    report();
-                }
                 self.plots.taken(&TAKEN_BY_LINES);
                 for (why, n) in drops.iter().take(40) {
                     tracing::debug!(

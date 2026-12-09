@@ -84,6 +84,9 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
+/// Of [`HITS`] and [`MISSES`], zlib-only requests'.
+static ZLIB_HITS: AtomicU64 = AtomicU64::new(0);
+static ZLIB_MISSES: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicU64 = AtomicU64::new(0);
@@ -537,6 +540,23 @@ impl Key {
     }
 }
 
+/// `LARP_DSTORAGE_CACHE_ZLIB=1`: zlib-only requests are stored and served
+/// too ([`wanted`]).
+fn cache_zlib() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_CACHE_ZLIB").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(smallest = ZLIB_SMALLEST, "dstorage store: zlib-only results are stored too (LARP_DSTORAGE_CACHE_ZLIB)");
+        }
+        on
+    })
+}
+
+/// The smallest zlib-only destination stored: below it a hit's lookup,
+/// read and CRC cost about what the inflate does.
+const ZLIB_SMALLEST: u32 = 64 << 10;
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
@@ -545,10 +565,15 @@ pub(crate) struct Wanted<'a> {
 
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib alone is stored only with `LARP_DSTORAGE_CACHE_ZLIB=1` and from
+/// [`ZLIB_SMALLEST`] up: its inflate is a small part of a request's time on
+/// a desktop, and a hit reads more bytes than the source it saves; on a
+/// 4+4-core laptop the workers' inflate was ~68 ms of CPU a frame, with
+/// the recording threads waiting for cores.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if request.options & BCPACK == 0
+        && !(request.options & ZLIB != 0 && request.destination_size >= ZLIB_SMALLEST && cache_zlib())
+    {
         return None;
     }
     match STATE.load(Acquire) {
@@ -652,6 +677,12 @@ impl Drop for Kept {
 }
 
 impl Wanted<'_> {
+    /// Whether the request is zlib alone (its key's decoding bits).
+    fn zlib_only(&self) -> bool {
+        let decoding = u32::from_le_bytes([self.key.0[44], self.key.0[45], self.key.0[46], self.key.0[47]]);
+        u64::from(decoding) & BCPACK == 0
+    }
+
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Acquire) != READY {
@@ -665,11 +696,17 @@ impl Wanted<'_> {
     fn get_from(&self, store: &Store) -> Option<Stored> {
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
+            if self.zlib_only() {
+                ZLIB_MISSES.fetch_add(1, Relaxed);
+            }
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
+                if self.zlib_only() {
+                    ZLIB_HITS.fetch_add(1, Relaxed);
+                }
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
                 Some(stored)
             }
@@ -784,6 +821,43 @@ impl Wanted<'_> {
             );
         }
     }
+}
+
+/// `LARP_DSTORAGE_STATS=1`, release builds: the store's counts with each
+/// report, at info.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn stats_on() -> bool {
+    std::env::var_os("LARP_DSTORAGE_STATS").is_some_and(|v| v == "1")
+}
+
+/// The store's line for `LARP_DSTORAGE_STATS` ([`stats_on`]).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn report_line() {
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let mb = |b: u64| b as f64 / 1e6;
+    tracing::info!(
+        "dstorage store (LARP_DSTORAGE_STATS), since the last line: served {} ({:.1} MB; zlib only {}), not found {} \
+         (zlib only {}), bad {}, not looked up: memory source {}, not read yet {}, file not known {}; stored {} \
+         ({:.1} MB), already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
+         {:.2} GB{}",
+        take(&HITS),
+        mb(take(&HIT_BYTES)),
+        take(&ZLIB_HITS),
+        take(&MISSES),
+        take(&ZLIB_MISSES),
+        take(&BAD),
+        take(&MEMORY),
+        take(&UNREADY),
+        take(&UNKNOWN_FILE),
+        take(&STORED),
+        mb(take(&STORED_BYTES)),
+        take(&DUPLICATES),
+        take(&DROPPED),
+        take(&OVER_CAP),
+        ENTRIES.load(Relaxed),
+        DATA_END.load(Relaxed) as f64 / 1e9,
+        if FULL.load(Relaxed) { ", full" } else { "" },
+    );
 }
 
 /// The store's line of the diagnostics report.
