@@ -549,11 +549,89 @@ mod copy_runs_tests {
     }
 }
 
+/// `LARP_COPY_STATS=1`: the copy queue's batched sends ([`Host::copy_send`])
+/// are measured and said at info with the frame line ([`copy_line`]): the
+/// copies asked for and the `CopyBufferRegion` calls made of them (after
+/// joining copies adjacent on both sides), those that would join if gaps of
+/// up to 256 bytes on the destination side were allowed, and the time of the
+/// recording, the `Close` and the `ExecuteCommandLists`. Measures only.
+fn copy_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_COPY_STATS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("copy queue: batched sends measured (LARP_COPY_STATS)");
+        }
+        on
+    })
+}
+
+/// [`copy_stats_on`]: sends, copies asked for, calls made, copies within
+/// 256 bytes of the one before on the destination side (same buffers),
+/// bytes, and nanoseconds recording, closing and executing.
+static COPY_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn copy_stats_add(copies: &[CopyRef<'_>], runs: &[Vec<usize>], local: &[u64; 2 * COPY_CLASSES], took: [std::time::Duration; 3]) {
+    let calls: u64 = (0..COPY_CLASSES).map(|k| local[2 * k]).sum();
+    let bytes: u64 = (0..COPY_CLASSES).map(|k| local[2 * k + 1]).sum();
+    let mut near = 0u64;
+    for run in runs {
+        let mut sorted: Vec<&CopyRef<'_>> = run.iter().map(|&i| &copies[i]).collect();
+        sorted.sort_unstable_by_key(|c| (c.to.as_raw() as usize, c.at));
+        for w in sorted.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.to.as_raw() == b.to.as_raw() && b.at >= a.at + a.len && b.at - (a.at + a.len) <= 256 {
+                near += 1;
+            }
+        }
+    }
+    for (i, v) in [
+        1,
+        copies.len() as u64,
+        calls,
+        near,
+        bytes,
+        took[0].as_nanos() as u64,
+        took[1].as_nanos() as u64,
+        took[2].as_nanos() as u64,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        COPY_STATS[i].fetch_add(v, Ordering::Relaxed);
+    }
+}
+
+fn copy_stats_line(frames: f64) {
+    if !copy_stats_on() {
+        return;
+    }
+    let c: [u64; 8] = std::array::from_fn(|i| COPY_STATS[i].swap(0, Ordering::Relaxed));
+    if c[0] == 0 {
+        return;
+    }
+    let f = |v: u64| v as f64 / frames;
+    tracing::info!(
+        "copy queue per frame (LARP_COPY_STATS): {:.1} batched sends, {:.0} copies asked, {:.0} CopyBufferRegion calls, \
+         {:.0} within 256 B of the one before on the destination, {:.2} MB; {:.2} ms recording, {:.2} ms Close, \
+         {:.2} ms ExecuteCommandLists",
+        f(c[0]),
+        f(c[1]),
+        f(c[2]),
+        f(c[3]),
+        f(c[4]) / 1e6,
+        f(c[5]) / 1e6,
+        f(c[6]) / 1e6,
+        f(c[7]) / 1e6,
+    );
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    copy_stats_line(frames);
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -7076,16 +7154,23 @@ impl Host {
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
                 // stay live until `number` finishes; global COPY_DEST->COPY_DEST
                 // enhanced barrier orders overlapping runs on a COPY queue.
+                let stats = copy_stats_on();
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let t0 = stats.then(std::time::Instant::now);
                         for (r_idx, run) in runs.iter_mut().enumerate() {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, run, &mut local);
                         }
+                        let t1 = stats.then(std::time::Instant::now);
                         list.Close()?;
+                        let t2 = stats.then(std::time::Instant::now);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+                            copy_stats_add(copies, &runs, &local, [t1 - t0, t2 - t1, t2.elapsed()]);
+                        }
                         Ok(())
                     })
                 };
