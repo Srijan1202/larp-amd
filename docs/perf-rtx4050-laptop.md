@@ -207,6 +207,17 @@ The store kept only BCPack results. `LARP_DSTORAGE_CACHE_ZLIB=1` stores zlib-onl
 
 - **Worse, so turned off.** The decoded results are several times the compressed source. On 16 GB of single-channel DDR5, reading them back costs more memory bandwidth than the inflate costs CPU. The store's original note was right for this machine too.
 
+### Fewer DirectStorage workers (`LARP_DSTORAGE_WORKERS`, 2026-12-10)
+
+The default is one worker per logical core (12), on top of 8 recording threads.
+
+| Session | fps median | p10 | Shown | Frame ms | Preparing | Draws |
+|---|---|---|---|---|---|---|
+| feed join v4 (12 workers) | 11.1–11.8 | 9.1–10.3 | 21.6–22.3 | 85–89 | 18.4–19.0 | 7,550 |
+| 6 workers | **12.0** | **10.6** | **23.8** | **83.1** | **16.5** | **8,080** |
+
+- **Better on every measure in a heavier scene**, and with the decoded-result store emptied before it (its BCPack results were being made again). Kept; 4 workers is tested next.
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
