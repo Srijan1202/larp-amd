@@ -117,6 +117,35 @@ Suggested order: 2 (driver cache size) → 1 (pipeline hold) → 4 (sleep cap on
 - **Cores:** binding the title to the 4 performance cores costs ~5 ms of submission preparing a frame. The 8 recording threads need the efficiency cores too.
 - **Overall:** every setting moved fps by about ±1, so what is left is Tier 2 (RAM) and Tier 3 (code).
 
+## Tracy profile (2026-12-10, 60 s in the open world)
+
+Build: `cargo build --release -p larp --features tracy --target-dir target-tracy`. Captured with Tracy 0.14.1 `tracy-capture -s 60`; read with `tracy-csvexport` (`-s` tab, `-e` self times, `-u` per event).
+
+- **Frames:**
+  - 72 ms on average in steady state.
+  - 84 ms while the pipelines left after a `drawn` hold were still being made in the background. That lasts ~1.5 min after the hold, with 2 workers at ~20 ms a frame each.
+- **Busy per 72 ms frame, by thread** (outermost zones, steady state):
+
+| Threads | Busy each | What |
+|---|---|---|
+| 8 recording threads | 36–39 ms | The title's recording phases (lighting, g-buffer, shadows, water…). The layer's own measured calls inside them are only ~2–3 ms (list reset 1.0, close 0.8, host calls 0.6). |
+| 1 submission thread | 27 ms | `ExecuteCommandLists` 23.6 ms: host calls 11 ms, of which `copy_send` is ~19 calls at 380 µs (many small `CopyBufferRegion`s, then Close and Execute). The present is 4.5 ms. |
+| 12 DirectStorage workers | 23 ms | ~1,800 requests a second, nearly all zlib. Inflate is **68 ms of CPU a frame** (about one core). Reads wait 1.7 ms each on the SSD. |
+| Lander and relay | 10–15 ms | Mostly waiting for the card's fences. |
+
+- **Reading:** the frame is the title's recording work on 8 threads plus a serial part. They share 12 hardware threads (4 P-cores with HT, 4 E-cores) with 12 DirectStorage workers that do the console's hardware decompression in software, at the same priority.
+- **DirectStorage store:** the decoded-result store (`dstorage/store.rs`) serves only BCPack requests. zlib requests are read and inflated every time.
+
+### Changes from the profile
+
+| # | Change | Switch | Status |
+|---|---|---|---|
+| 6 | DirectStorage workers' thread priority | `LARP_DSTORAGE_PRIORITY=-1` (below normal; default 0 = unchanged) | Built; on in the runner's `launch.ps1` for the next A/B |
+| 7 | Fewer DirectStorage workers | `LARP_DSTORAGE_WORKERS=6` (exists) | To test after 6 |
+| 8 | Background pipeline workers during play | `LARP_PIPELINE_BACKGROUND_THREADS=1` (exists) | Optional: shorter hitch window vs. longer background |
+| 9 | `copy_send`: fewer, larger copies | code | Candidate: merge runs that do not overlap into one list |
+| 10 | zlib results in the decoded store | code | Candidate: needs a cap well under the 256 GB default (disk 512 GB) and a check that reads of the larger decoded entries cost less than the inflate they save |
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.

@@ -453,11 +453,23 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let priority = worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
+        if priority != 0 {
+            tracing::info!(priority, workers, "dstorage: workers' thread priority (LARP_DSTORAGE_PRIORITY)");
+        }
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        #[cfg(windows)]
+                        if priority != 0 {
+                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                            // SAFETY: this thread's own priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -1097,6 +1109,19 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
+/// The workers' thread priority, `LARP_DSTORAGE_PRIORITY=<-2..2>` (not
+/// given, or not a number: 0, the priority they are created with). On the
+/// console a request's inflate and BCPack decode are the hardware's and take
+/// no processor from the title; here every one is a worker's, and the
+/// workers (one for each host processor by default) take their turns with
+/// the title's recording threads. One run of a 4+4-core laptop: twelve
+/// workers busy 23 ms each of a 72 ms frame, 68 ms of it inflating, beside
+/// eight recording threads busy 37 ms each. -1 (below normal) lets the
+/// recording threads go first; the requests then finish later.
+fn worker_priority(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse::<i32>().ok()).map_or(0, |p| p.clamp(-2, 2))
+}
+
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
@@ -1279,6 +1304,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn worker_priority_is_off_unless_given_and_clamped() {
+        assert_eq!(worker_priority(None), 0);
+        assert_eq!(worker_priority(Some("")), 0);
+        assert_eq!(worker_priority(Some("below")), 0);
+        assert_eq!(worker_priority(Some(" -1 ")), -1);
+        assert_eq!(worker_priority(Some("-9")), -2);
+        assert_eq!(worker_priority(Some("5")), 2);
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
