@@ -199,6 +199,14 @@ Build: `cargo build --release -p larp --features tracy --target-dir target-tracy
 
 The store kept only BCPack results. `LARP_DSTORAGE_CACHE_ZLIB=1` stores zlib-only results of 64 KiB and up as well, so a second read of the same request is a file read and a CRC check, not an inflate. `LARP_DSTORAGE_STATS=1` prints the store's hits and misses at info in release builds. The cap is set to 40 GB (`LARP_DSTORAGE_CACHE_GB`); the default of 256 GB is more than the laptop's free disk.
 
+| Session | fps median | p10 | Shown | Frame ms | Store traffic |
+|---|---|---|---|---|---|
+| feed join v4 (zlib not stored) | 11.1–11.8 | 9.1–10.3 | 21.6–22.3 | 85–89 | — |
+| zlib cache, first run (filling) | 11.8 | 10.2 | 23.5 | 84.5 | ~10 GB written |
+| zlib cache, second run | **10.8** | **8.8** | 21.2 | **98.9** | 28.5 GB served in 6.7 min (peaks ~490 MB/s), 89k zlib hits |
+
+- **Worse, so turned off.** The decoded results are several times the compressed source. On 16 GB of single-channel DDR5, reading them back costs more memory bandwidth than the inflate costs CPU. The store's original note was right for this machine too.
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
