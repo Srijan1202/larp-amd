@@ -146,6 +146,26 @@ Build: `cargo build --release -p larp --features tracy --target-dir target-tracy
 | 9 | `copy_send`: fewer, larger copies | code | Candidate: merge runs that do not overlap into one list |
 | 10 | zlib results in the decoded store | code | Candidate: needs a cap well under the 256 GB default (disk 512 GB) and a check that reads of the larger decoded entries cost less than the inflate they save |
 
+## What other low-VRAM forks do (read 2026-12-10)
+
+| Fork | Machine | What it reports | What gets it there |
+|---|---|---|---|
+| `ImTaneax/VIctory-RTX3050-4gb` (VIctory lineage) | RTX 3050 Laptop 4 GB, i5-12450H (4P+4E), 16 GB | **7–8 fps** native in the world (7–13 in its status). "RAM is still the limit; 30 fps not reached." | Descriptor-heap sync spread over threads, more frames in flight (`SUBMIT_FRAMES=3`), relay signalling earlier. Its 25–30 is frame generation (`PLAY_FRAMEGEN_LAPTOP.cmd`). |
+| `nahueldlsl/VIctory-RTX3050-8GB-Hybrid` (larp v1.2.1) | RTX 3050 8 GB, **desktop Ryzen 5 3600, 32 GB** | 30 fps native only in scenes under 2,500 draws; **22 fps** in heavy outdoor scenes (2.5k–4.9k draws). 60 shown with FSR FG 2x. | DLSS Performance Preset E, **Reflex off** (measured +15.5 ms p95 sawtooth with it on), pipeline wait 6 ms, `-C target-cpu=znver2`, 32 GB RAM, ray tracing off. |
+| `zhu120212-dot/larp-NVIDIA` | RTX 5060 Laptop, **Core Ultra 7 255HX** (8P+12E) | "Stable ~30" | DLSS frame generation 3x through Streamline; a far stronger CPU. |
+
+**Comparison:**
+- Our test area draws 5,000–11,000 a frame, two to four times their heavy scenes, on a weaker CPU with single-channel RAM.
+- Our ~14 fps native there is not behind them. Their "25–30" is either light scenes on a desktop CPU, or frame generation.
+
+**What carries over:**
+
+| # | Change | How | Cost |
+|---|---|---|---|
+| 11 | DLSS frame generation 2x (Ada supports it; the log says "at most 1 generated") | F10 → Picture → Frame generation 2x (generator DLSS) | Latency of a 14 fps base; the GPU has room, it idles ~40 ms a frame |
+| 12 | Reflex off | F10 → Picture → NVIDIA Reflex off | Measured by the 3050 8 GB fork to cut p95 spikes when CPU-bound |
+| 13 | A build for this CPU | `RUSTFLAGS="-C target-cpu=native" cargo build --release -p larp --target-dir target-native` | A few % of CPU at most; the cache key is unchanged |
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
