@@ -326,6 +326,9 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.join(start, from, to) {
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -346,6 +349,72 @@ impl Feed {
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+impl Feed {
+    /// With `LARP_FEED_JOIN` ([`join_gap`]): title bytes `[from, to)` of the
+    /// heap joined to the copy queued last, where they begin at most the gap
+    /// after its end on the card buffer's side and its upload memory can
+    /// grow in place ([`Staging::extend`]). The gap's bytes go up with them,
+    /// as title memory holds them now: on the console a CPU cache line can be
+    /// written back at any moment, so a title never leaves bytes the card
+    /// still reads in a state it would mind the card seeing; and the card's
+    /// own ranges ([`cards_own`]), which title memory does not hold, are never
+    /// in a gap. Copies were ~0.65 us of the submitting thread each, ~9,500
+    /// a frame on a 4+4-core laptop, 70% of them within 256 bytes of the one
+    /// before. Whether it joined.
+    fn join(&mut self, start: usize, from: usize, to: usize) -> bool {
+        let Some(most) = join_gap() else { return false };
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return false;
+        }
+        let Some(last) = self.queued.last_mut() else { return false };
+        let Some(arena) = last.arena else { return false };
+        let end = last.at + last.len;
+        let rel = (from - start) as u64;
+        if rel < end || rel - end > most {
+            return false;
+        }
+        let gap_from = start + end as usize;
+        if gap_from < from && outside(gap_from, from, &self.cards_own) != [(gap_from, from)] {
+            return false;
+        }
+        let extra = (to - gap_from) as u64;
+        let Some(data) = self.staging.extend(arena, last.offset + last.len, extra) else { return false };
+        take(gap_from, data, to - gap_from);
+        last.len += extra;
+        JOINED[0].fetch_add(1, Ordering::Relaxed);
+        JOINED[1].fetch_add((from - gap_from) as u64, Ordering::Relaxed);
+        true
+    }
+}
+
+/// `LARP_FEED_JOIN=<bytes>` (1 to 4096): the most bytes between a range and
+/// the copy queued before it for the two to go up as one ([`Feed::join`]).
+/// Not given, 0 or not a number: off.
+fn join_gap() -> Option<u64> {
+    static GAP: OnceLock<Option<u64>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = parse_join_gap(std::env::var("LARP_FEED_JOIN").ok().as_deref());
+        if let Some(gap) = gap {
+            tracing::info!(gap, "the fed graphics heap: a range within this many bytes of the copy before it joins it (LARP_FEED_JOIN)");
+        }
+        gap
+    })
+}
+
+fn parse_join_gap(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).map(|n| n.min(4096))
+}
+
+/// Ranges joined to the copy before them ([`Feed::join`]) and the gap bytes
+/// that went up with them, since the start.
+static JOINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`JOINED`], for the copy queue's measured line (`LARP_COPY_STATS`).
+pub(crate) fn joined() -> [u64; 2] {
+    JOINED.each_ref().map(|j| j.load(Ordering::Relaxed))
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -1663,5 +1732,27 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn join_gap_is_off_unless_a_positive_number_and_capped() {
+        assert_eq!(parse_join_gap(None), None);
+        assert_eq!(parse_join_gap(Some("0")), None);
+        assert_eq!(parse_join_gap(Some("on")), None);
+        assert_eq!(parse_join_gap(Some(" 256 ")), Some(256));
+        assert_eq!(parse_join_gap(Some("100000")), Some(4096));
+    }
+
+    #[test]
+    fn a_gap_touching_the_cards_own_ranges_is_not_whole_outside_them() {
+        let own = [(100, 200)];
+        assert_eq!(outside(50, 90, &own), [(50, 90)]);
+        assert_ne!(outside(90, 110, &own), [(90, 110)]);
+        assert_ne!(outside(150, 210, &own), [(150, 210)]);
     }
 }

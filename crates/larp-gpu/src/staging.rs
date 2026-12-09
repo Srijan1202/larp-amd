@@ -161,6 +161,30 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// `extra` bytes right after `end` of arena `arena`, where the last piece
+    /// cut from it (the current arena's) ended at `end` before its rounding
+    /// on 16: that piece grows by them, as if it had been cut that long, and
+    /// the bytes' place is returned. `None`, with nothing changed, where
+    /// anything was cut after that piece, the arena is not the current one,
+    /// or it has no room. For a user that joins a write to the one before it
+    /// (`crate::heapfeed`, `LARP_FEED_JOIN`).
+    pub(crate) fn extend(&mut self, arena: usize, end: u64, extra: u64) -> Option<*mut u8> {
+        if self.current != Some(arena) {
+            return None;
+        }
+        let a = &mut self.arenas[arena];
+        if a.used != end.max(1).next_multiple_of(16) {
+            return None;
+        }
+        let used = (end + extra).max(1).next_multiple_of(16);
+        if used > ARENA {
+            return None;
+        }
+        a.used = used;
+        // SAFETY: inside the arena's mapping (`used` <= `ARENA` bytes).
+        Some(unsafe { a.data.add(end as usize) })
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
