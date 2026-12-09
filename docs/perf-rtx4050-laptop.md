@@ -1,0 +1,110 @@
+# Performance plan: i5-13420H + RTX 4050 Laptop
+
+Branch `perf/rtx4050-laptop`. Measured findings, ranked changes, and how to test them.
+
+## The machine
+
+| Part | What it is | Why it matters here |
+|---|---|---|
+| CPU | i5-13420H: 4 performance cores (8 threads) + 4 efficiency cores, 12 threads | The title was written for 7 uniform Zen 2 cores. Our CPU is the limit. |
+| RAM | 16 GB, **one** DDR5-4800 stick (single channel) | Half the memory bandwidth of dual channel. RAM is 93–97% used while playing. |
+| GPU | RTX 4050 Laptop, 6 GB (5.9 GB usable, ~4.7 GB budget) | Mostly idle. Card memory spills ~1.2 GB into shared memory. |
+| Runner | larp-amd 4.6.1 at `D:\games\CNF-Larp-AMD` | Custom `larp.exe` from this branch; the original is kept as `larp.exe.original`. |
+
+## Baseline (session of 2026-12-09, `tools/perf/session-report.ps1`)
+
+```
+world     174 samples of 5 s (14.5 min at >= 1000 draws/frame) of 33.5 min
+fps       median 14.3  p10 11.4  p90 18.5  mean 14.8
+frame     70.2 ms: 14.3 ms preparing submissions, 0.1 ms waiting on the GPU, 6266 draws
+start     held 964 s for pipelines
+```
+
+**The game is CPU-bound.** The layer waits 0.1 ms a frame for the GPU, and the card sits idle about 43 ms of every frame. Lowering graphics settings barely helps; the fps comes from CPU time.
+
+Where a 70 ms frame goes (from the earlier `LARP_CARD_TIMES` run):
+- **~45 ms:** the title's own work before it records draws (game logic, streaming, AI). This is native x86 code; the layer does not translate it.
+- **~50 ms:** recording and submitting, overlapping the above. Inside the layer:
+  - `ExecuteCommandLists` takes 22–27 ms.
+  - The present takes ~22 ms, because it force-drains held submissions (`queue.rs` `release_held_at_present`).
+  - About 14,600 descriptor table fills and 9,500 heap-feed copies a frame.
+- **"Preparing"** (the submission's CPU work) scales with draws: 11 ms at 4k draws, 31 ms at 11k.
+
+## Findings from this pass
+
+1. **The shader cache survives custom builds.**
+   - The custom `larp.exe` embeds the same translator digests as the release (`LARP_SHADER_SOURCES` a9752342…, `LARP_SHADER_CACHE_SOURCE` 43f6011a…). Both are keyed "by sources", because `translation-manifest.txt` is empty in the release too.
+   - So the key is the same, and rebuilding with changes outside `larp-shader` and `shader_cache.rs` keeps every translation.
+2. **The 16-minute start was pipelines, not shaders.**
+   - The run queued 88,561 pipelines from earlier sessions (`pipeline_hold = all`).
+   - Most were passed over because their blobs were on disk. The last ~18,500 compiled at about 24 a second.
+   - That run wrote 5,205 new pipeline blobs and 2,129 new shader translations. The run before it wrote 307 and 347.
+   - Cause not yet confirmed. Candidates:
+     - The driver refused older blobs. NVIDIA's own cache `%LOCALAPPDATA%\NVIDIA\DXCache` is at 4.6 GB, about its default size limit.
+     - New areas visited.
+     - New quad-mask variants.
+   - The blob counters (`pipeline/blobs.rs` `say`) are debug-level and only print in a `diagnostics` build.
+3. **Thread placement is a real trade-off on this CPU.**
+   - `cpu_cores = fast` (the default) binds the title's threads to the 4 performance cores.
+   - `free` (current) lets Windows also use the 4 efficiency cores.
+   - The layer runs 8 recording threads (`subrender`), so `free` may win on throughput while `fast` may win on the main thread's latency. This needs an A/B, not a guess.
+4. **The layer's CPU optimisations are already on:** `LARP_FAST_HEAP_TABLES`, `LARP_OPT_COPY_BATCH`, `LARP_OPT_VIEW_MIRROR`, `LARP_OPT_LIST_REUSE`, `LARP_OPT_RELEASE_HELD`. Late submission (`host::late`) is also on, so the card already overlaps the next frame's recording.
+5. **System settings are fine.**
+   - Windows power mode is "Best performance" on AC.
+   - The runner picks the RTX 4050 itself, so the missing per-app GPU preference for the new path does not matter.
+
+## Ranked changes
+
+### Tier 1: settings only, no rebuild (test first)
+
+| # | Change | Where | Expected | Risk |
+|---|---|---|---|---|
+| 1 | `pipeline_hold = drawn` | `options.ini` | Start in ~1–2 min instead of up to 16. The title waits only for the ~2,760 drawn and ~1,230 dispatched pipelines; the rest build in the background. | Some hitching in the first minutes while the background compiles. |
+| 2 | NVIDIA Control Panel → Manage 3D settings → Shader Cache Size → **10 GB** (or Unlimited) | Driver | Fewer driver-side recompiles; likely removes the slow ~18k tail at start. | None (disk space). |
+| 3 | `cpu_cores = fast` vs `free` | `options.ini` | Unknown: ±10%. | None. |
+| 4 | `LARP_SLEEP_CAP` on vs off (line 148 of `bin\launch.ps1`) | `launch.ps1` | Unknown: removes 16 ms title sleeps at three places. | Pacing may change; revert by commenting out the line. |
+| 5 | `texture_detail = 2` levels down | `settings.ini` `[picture]` | Gets card memory under budget (no 1.2 GB spill into shared RAM), which also frees system RAM. | Blurrier textures. |
+
+### Tier 2: hardware and habits (largest single wins for a CPU-bound game)
+
+- **A second 16 GB DDR5-4800 SO-DIMM.** Dual channel doubles memory bandwidth and ends the 95% RAM pressure, which forces Windows to compress 3.5 GB. CPU-bound emulation-style workloads commonly gain 15–30% from this.
+- **Run `E:\games\america\free-ram-before-play.cmd`, and close VS Code and browsers before playing.**
+
+### Tier 3: code (needs a profile first; each change stays opt-in behind a switch)
+
+The order follows the measured cost. Each needs a Tracy capture (`cargo build --release -p larp --features tracy`) of one open-world minute first, so the work goes where the time actually is.
+
+1. **The present's forced drain (~22 ms).**
+   - Today the title's present thread submits everything queues still hold, under one lock.
+   - Candidate: hand the drain to the existing lander/relay thread and let the present return once the back-buffer copy is queued.
+   - The ordering rules in `release_held_at_present` (a producer before any consumer forced past a wait) must hold; this is the riskiest item.
+2. **Descriptor tables (~14.6k fills a frame).**
+   - Measure the `LARP_FAST_HEAP_TABLES` hit rate.
+   - Candidate: key transient tables by a hash of their source slots across frames, so an unchanged table is reused instead of rebuilt (most open-world draws repeat frame to frame).
+3. **Heap-feed copies (~9.5k a frame in ~10 sends).**
+   - Candidate: coalesce adjacent ranges into one `CopyDescriptors` call per send, as `LARP_OPT_COPY_BATCH` does for uploads.
+4. **Pipeline blob diagnostics at info level:** print the blob counters once at exit in release builds, so finding 2 can be confirmed without a diagnostics build.
+
+Done so far on this branch:
+- `LARP_SLEEP_CAP` (commit 4b8492e): an opt-in cap on the title's long `Sleep` calls at chosen places.
+- `tools/perf/session-report.ps1`: this document's numbers, for every A/B session.
+
+## Test protocol
+
+1. Change **one** thing at a time (one row of Tier 1).
+2. Start the game and load the save. Play **at least 10 minutes in the same open-world area** (the same loop or drive each time), then quit normally. Do not kill the process: a kill loses unwritten pipeline blobs.
+3. Run:
+   ```powershell
+   D:\dev\larp-amd\tools\perf\session-report.ps1 -Label "<what changed>" -Csv D:\perf-runs.csv
+   ```
+4. Compare `fps_median` and `fps_p10` in `D:\perf-runs.csv`. Keep a change only if the median rises by more than ~1 fps (session-to-session noise is about that).
+5. Run the baseline again at the end. Driver caches warm up, so the first and last runs bracket the drift.
+
+Suggested order: 2 (driver cache size) → 1 (pipeline hold) → 4 (sleep cap on vs off) → 3 (cores) → 5 (textures).
+
+## Expectations
+
+25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
+- **Settings alone** are unlikely to give more than 10–20%.
+- **Dual-channel RAM** is the most likely single step up.
+- **The Tier 3 code items** attack the layer's ~45–50 ms. They can close the rest of the gap only if the profile shows that time is on the critical path, not overlapped.
