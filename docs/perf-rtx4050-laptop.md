@@ -215,8 +215,10 @@ The default is one worker per logical core (12), on top of 8 recording threads.
 |---|---|---|---|---|---|---|
 | feed join v4 (12 workers) | 11.1–11.8 | 9.1–10.3 | 21.6–22.3 | 85–89 | 18.4–19.0 | 7,550 |
 | 6 workers | **12.0** | **10.6** | **23.8** | **83.1** | **16.5** | **8,080** |
+| 4 workers | **12.7** | **10.8** | **24.9** | **78.2** | **16.2** | 7,192 |
 
-- **Better on every measure in a heavier scene**, and with the decoded-result store emptied before it (its BCPack results were being made again). Kept; 4 workers is tested next.
+- **6 was better on every measure in a heavier scene**, and with the decoded-result store emptied before it (its BCPack results were being made again).
+- **4 was better again**, in a somewhat lighter scene and a shorter session (3.2 min in the world). Kept. `LARP_PIPELINE_BACKGROUND_THREADS=1` (default 2) is tested next: the background compiles after the hold cost ~2 fps while they run.
 
 ## Expectations
 
