@@ -233,6 +233,15 @@ Measured on the title's threads, per frame, over a 5.5 min session:
 - Holding is ~1.5 µs a section, waiting ~4 µs: eight threads queue on one lock, and a waiter that sleeps pays for being woken.
 - **`LARP_FEED_LANES=8`** deals the heap's 64 KiB blocks to 8 lanes, each with its own lock, queue and 4 MiB upload arenas. All copies of a byte stay in one lane and keep their order; the first fill goes up before every lane.
 
+| Session | Time in announcements | Waiting | Holding | Copy calls | fps median | p10 | Shown | Draws |
+|---|---|---|---|---|---|---|---|---|
+| one lock (background compile 1) | ~57 ms | ~40 ms | ~15 ms | ~2,750 | 12.4 | 10.5 | 24.3 | 7,502 |
+| 8 lanes | **~31 ms** | **~16 ms** | ~13.5 ms | ~4,400 | 12.2 | **11.0** | 23.5 | **8,359** |
+
+- **The time in announcements nearly halved.** The fps held in the heaviest scene of the recent runs (11% more draws), with the best p10 so far; no visual problems were seen. Kept.
+- Copies rose (joins stop at a block's end, and each lane joins only its own copies): ~1 ms more of recording on the submission thread.
+- Half the waiting is left. Some blocks are written by several threads at once, and a thread preempted while holding a lane's lock (the CPU is oversubscribed) holds up the others. 16 lanes are tested next.
+
 ## Expectations
 
 25–30 fps needs a 33–40 ms frame; today it is 70 ms, and about 45 ms of that is the title's own CPU work.
