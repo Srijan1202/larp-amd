@@ -441,7 +441,7 @@ impl Feed {
         for (gap_from, gap_to) in [(end, rel), (rel_to, at)] {
             if gap_from < gap_to {
                 let (a, b) = (start + gap_from as usize, start + gap_to as usize);
-                if outside(a, b, &self.cards_own) != [(a, b)] {
+                if touches(a, b, &self.cards_own) {
                     return Err(Miss::CardsOwn);
                 }
             }
@@ -666,6 +666,12 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 }
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+/// Whether any of `skip` meets `[from, to)`: whether [`outside`] would cut
+/// it (no list made).
+fn touches(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
+    skip.iter().any(|&(a, b)| a < to && b > from)
+}
+
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
@@ -729,9 +735,17 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Nearly always one piece: no list made under the lock.
+            let (one, cut);
+            let pieces: &[(usize, usize)] = if touches(from, to, &feed.cards_own) {
+                cut = outside(from, to, &feed.cards_own);
+                &cut
+            } else {
+                one = [(from, to)];
+                &one
+            };
             let mut kept = 0;
-            for (a, b) in pieces {
+            for &(a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -1940,5 +1954,8 @@ mod join_tests {
         assert_eq!(outside(50, 90, &own), [(50, 90)]);
         assert_ne!(outside(90, 110, &own), [(90, 110)]);
         assert_ne!(outside(150, 210, &own), [(150, 210)]);
+        for (a, b) in [(50, 90), (90, 110), (150, 210), (0, 100), (100, 200), (200, 300)] {
+            assert_eq!(touches(a, b, &own), outside(a, b, &own) != [(a, b)], "{a}..{b}");
+        }
     }
 }
