@@ -188,6 +188,11 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // Release builds too: `LARP_STACKS` (nothing unless given) is the
+    // sampling profile a laptop without a profiler can take
+    // (`tools/perf/stack-profile.py`).
+    #[cfg(not(feature = "diagnostics"))]
+    larp_loader::dump_stacks_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
