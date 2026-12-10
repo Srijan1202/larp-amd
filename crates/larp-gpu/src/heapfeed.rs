@@ -193,7 +193,7 @@ pub(crate) struct Queued {
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Upload memory left free before `offset` in its piece, for a range
-    /// that comes just below this one to join it there ([`Feed::join`]).
+    /// that comes just below this one to join it there ([`Lane::join`]).
     pub(crate) head: u64,
     /// Upload memory left free after `offset + len` in its piece, for a
     /// range that comes just after this one to join it there.
@@ -220,8 +220,9 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
-    queued: Vec<Queued>,
-    staging: Staging,
+    /// The copies queued and their upload memory: the heap's first fill,
+    /// and every announcement's unless the lanes take them ([`lanes`]).
+    lane: Lane,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -238,10 +239,15 @@ struct Feed {
     follow: Follow,
 }
 
+/// Copies queued in order and the upload memory they are cut from.
+struct Lane {
+    queued: Vec<Queued>,
+    staging: Staging,
+}
+
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
-    queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    lane: Lane { queued: Vec::new(), staging: Staging::new("upload memory of the fed graphics heap", uploads_made) },
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -325,22 +331,47 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    /// [`Lane::queue`] on the feed's own lane, with the check's model.
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        let Feed { lane, cards_own, model, .. } = self;
+        #[cfg(feature = "diagnostics")]
+        let model = model.as_deref_mut();
+        #[cfg(not(feature = "diagnostics"))]
+        let Feed { lane, cards_own, .. } = self;
+        #[cfg(not(feature = "diagnostics"))]
+        let model = None;
+        lane.queue(cards_own, None, start, from, to, made, model)
+    }
+}
+
+impl Lane {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
+    /// copy queued, in this one section of the lane's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        if self.join(start, from, to) {
+    /// made, and nothing was taken or queued. `cards_own`: the card's own
+    /// ranges ([`cards_own`]); `block`: with lanes, the bytes of a block,
+    /// which a join does not leave ([`lanes`]); `model`: with the check,
+    /// the heap's bytes as queued, from its start.
+    #[allow(clippy::too_many_arguments)]
+    fn queue(
+        &mut self,
+        cards_own: &[(usize, usize)],
+        block: Option<u64>,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        model: Option<&mut [u8]>,
+    ) -> Result<(), Want> {
+        let checking = model.is_some();
+        if !checking && self.join(cards_own, block, start, from, to) {
             return Ok(());
         }
         let len = (to - from) as u64;
-        // Joining: a small range's piece keeps room below it ([`Feed::join`]).
-        #[cfg(feature = "diagnostics")]
-        let checking = self.model.is_some();
-        #[cfg(not(feature = "diagnostics"))]
-        let checking = false;
+        // Joining: a small range's piece keeps room below it ([`Lane::join`]).
         let head = match join_gap() {
             Some(gap) if !checking && len <= JOIN_HEAD_FOR => gap * JOIN_HEAD_GAPS,
             _ => 0,
@@ -351,29 +382,28 @@ impl Feed {
         let (offset, data) = (offset + head, unsafe { data.add(head as usize) });
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
-        #[cfg(feature = "diagnostics")]
-        if let Some(model) = &mut self.model {
+        if let Some(model) = model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head, tail });
-            QUEUED.store(true, Ordering::Release);
+            mark_queued();
             return Ok(());
         }
         take(from, data, to - from);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, head, tail });
-        QUEUED.store(true, Ordering::Release);
+        mark_queued();
         Ok(())
     }
 }
 
-impl Feed {
+impl Lane {
     /// With `LARP_FEED_JOIN` ([`join_gap`]): title bytes `[from, to)` of the
     /// heap joined to one of the last [`JOIN_BACK`] copies queued, where they
     /// lie within the gap of it on the card buffer's side and its upload
-    /// memory has room ([`Feed::join_to`]). The gap's bytes go up with them,
+    /// memory has room ([`Lane::join_to`]). The gap's bytes go up with them,
     /// as title memory holds them now: on the console a CPU cache line can be
     /// written back at any moment, so a title never leaves bytes the card
     /// still reads in a state it would mind the card seeing; and the card's
@@ -385,12 +415,8 @@ impl Feed {
     /// before others is joined only while none of those others overlaps the
     /// range: they go up after it, and their bytes are older. Whether it
     /// joined.
-    fn join(&mut self, start: usize, from: usize, to: usize) -> bool {
+    fn join(&mut self, cards_own: &[(usize, usize)], block: Option<u64>, start: usize, from: usize, to: usize) -> bool {
         let Some(most) = join_gap() else { return false };
-        #[cfg(feature = "diagnostics")]
-        if self.model.is_some() {
-            return false;
-        }
         let n = self.queued.len();
         if n == 0 {
             miss(Miss::Nothing);
@@ -399,7 +425,7 @@ impl Feed {
         let (rel, rel_to) = ((from - start) as u64, (to - start) as u64);
         let mut first_miss = None;
         for j in (n.saturating_sub(JOIN_BACK)..n).rev() {
-            match self.join_to(j, start, rel, rel_to, most) {
+            match self.join_to(cards_own, block, j, start, rel, rel_to, most) {
                 Ok(()) => {
                     if j + 1 < n {
                         JOINED[4].fetch_add(1, Ordering::Relaxed);
@@ -421,15 +447,30 @@ impl Feed {
         false
     }
 
-    /// [`Feed::join`] into queued copy `j`, for heap bytes `[rel, rel_to)`:
+    /// [`Lane::join`] into queued copy `j`, for heap bytes `[rel, rel_to)`:
     /// below it in the room left below its upload memory, past its end in
     /// the room left after it (or, the arena's last piece, by growing it),
     /// and what lies inside it written over it, newer; the gaps between with
     /// title bytes. Nothing is changed when it is refused.
-    fn join_to(&mut self, j: usize, start: usize, rel: u64, rel_to: u64, most: u64) -> Result<(), Miss> {
+    #[allow(clippy::too_many_arguments)]
+    fn join_to(
+        &mut self,
+        cards_own: &[(usize, usize)],
+        block: Option<u64>,
+        j: usize,
+        start: usize,
+        rel: u64,
+        rel_to: u64,
+        most: u64,
+    ) -> Result<(), Miss> {
         let c = &self.queued[j];
         let Some(arena) = c.arena else { return Err(Miss::OwnBuffer) };
         let (at, end) = (c.at, c.at + c.len);
+        // With lanes: never past the range's block, whose lane alone holds
+        // its bytes.
+        if block.is_some_and(|b| at / b != rel / b) {
+            return Err(Miss::Far);
+        }
         if rel > end + most || rel_to + most < at {
             return Err(Miss::Far);
         }
@@ -441,7 +482,7 @@ impl Feed {
         for (gap_from, gap_to) in [(end, rel), (rel_to, at)] {
             if gap_from < gap_to {
                 let (a, b) = (start + gap_from as usize, start + gap_to as usize);
-                if touches(a, b, &self.cards_own) {
+                if touches(a, b, cards_own) {
                     return Err(Miss::CardsOwn);
                 }
             }
@@ -494,15 +535,192 @@ impl Feed {
     }
 }
 
-/// How many of the copies queued last a range may join ([`Feed::join`]).
+/// The copies queued so far, taken for host submission `number` (their
+/// upload pieces marked taken by it), with the card buffer: the feed's own
+/// lane's first (the heap's first fill goes up before anything announced
+/// after it), then each lane's ([`lanes`]). `None` before the card buffer
+/// is made.
+fn drain(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut feed = feed();
+    QUEUED.store(false, Ordering::Release);
+    let mut queued = std::mem::take(&mut feed.lane.queued);
+    for q in &queued {
+        feed.lane.staging.taken(q.arena, number);
+    }
+    let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+    if let Some(n) = lanes() {
+        for lane in &LANES[..n] {
+            let mut guard = lock_lane(lane);
+            let LaneState { lane, .. } = &mut *guard;
+            for q in &lane.queued {
+                lane.staging.taken(q.arena, number);
+            }
+            queued.append(&mut lane.queued);
+        }
+    }
+    Some((queued, buffer))
+}
+
+/// Copies are queued ([`queued`]); stored only when not already, so the
+/// announcing threads do not all write its line.
+fn mark_queued() {
+    if !QUEUED.load(Ordering::Relaxed) {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
+/// `LARP_FEED_LANES=<n>` (2 to [`LANES_MOST`]; not with the check): the
+/// heap's bytes are dealt to `n` lanes by blocks of [`LANE_BLOCK`] bytes,
+/// each lane with its own lock, queue and upload memory, so the title's
+/// threads announcing apart parts of the heap do not wait for each other.
+/// With the one lock, ~10,000 announcements a frame on eight recording
+/// threads (a 4+4-core laptop) spent ~57 ms a frame in all in them, ~40 ms
+/// of it waiting for the lock and ~15 ms holding it.
+///
+/// What keeps the card's bytes right: a byte lies in one block and a block
+/// in one lane, so all copies of a byte are in one lane, queued in the
+/// order their bytes were taken, and go up in that order; lanes hold apart
+/// bytes, so their order against each other does not matter. A join never
+/// leaves the range's block ([`Lane::join_to`]); a range over blocks is
+/// queued block by block. The heap's first fill is on the feed's own lane,
+/// which goes up first ([`drain`]); an announcement goes to the lanes once
+/// the heap's range is known ([`RANGE`], set after the lanes open).
+fn lanes() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            return None;
+        }
+        let n = parse_lanes(std::env::var("LARP_FEED_LANES").ok().as_deref());
+        if let Some(n) = n {
+            tracing::info!(
+                lanes = n,
+                block = LANE_BLOCK,
+                "the fed graphics heap: announcements dealt to lanes by block, each with its own lock (LARP_FEED_LANES)"
+            );
+        }
+        n
+    })
+}
+
+fn parse_lanes(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 2).map(|n| n.min(LANES_MOST))
+}
+
+const LANES_MOST: usize = 16;
+/// Bytes of a block of the heap ([`lanes`]).
+const LANE_BLOCK: u64 = 64 << 10;
+/// Bytes of a lane's upload arenas: a quarter of the feed's own, as there
+/// are many lanes.
+const LANE_ARENA: u64 = 4 << 20;
+
+/// A lane ([`lanes`]): the heap's range once its card buffer is made, the
+/// card's own ranges as the feed holds them, and its copies.
+struct LaneState {
+    heap: Option<(usize, usize)>,
+    cards_own: Vec<(usize, usize)>,
+    lane: Lane,
+}
+
+static LANES: [Mutex<LaneState>; LANES_MOST] = [const {
+    Mutex::new(LaneState {
+        heap: None,
+        cards_own: Vec::new(),
+        lane: Lane {
+            queued: Vec::new(),
+            staging: Staging::with_arena("upload memory of a lane of the fed graphics heap", uploads_made, LANE_ARENA),
+        },
+    })
+}; LANES_MOST];
+
+fn lock_lane(lane: &'static Mutex<LaneState>) -> std::sync::MutexGuard<'static, LaneState> {
+    lane.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`written`] with lanes ([`lanes`]): title bytes `[from, to)`, inside the
+/// heap that begins at `start`, block by block, each in its lane's lock.
+fn written_in_lanes(from: usize, to: usize, start: usize, event: Event, n: usize) {
+    let mut at = from;
+    let mut made: Option<Made> = None;
+    let mut refused = false;
+    while at < to {
+        let block = ((at - start) as u64) / LANE_BLOCK;
+        let block_to = (start + ((block + 1) * LANE_BLOCK) as usize).min(to);
+        let asked = std::time::Instant::now();
+        let mut guard = lock_lane(&LANES[block as usize % n]);
+        let held = std::time::Instant::now();
+        LOCK_TIMES[0].fetch_add((held - asked).as_nanos() as u64, Ordering::Relaxed);
+        LOCK_TIMES[2].fetch_add(1, Ordering::Relaxed);
+        if guard.heap.is_none() {
+            drop(guard);
+            count(DROPPED, 1);
+            count(DROPPED + 1, (to - at) as u64);
+            return;
+        }
+        let LaneState { lane, cards_own, .. } = &mut *guard;
+        let (one, cut);
+        let pieces: &[(usize, usize)] = if touches(at, block_to, cards_own) {
+            cut = outside(at, block_to, cards_own);
+            &cut
+        } else {
+            one = [(at, block_to)];
+            &one
+        };
+        let mut wanted: Option<(Want, usize)> = None;
+        let mut kept = 0;
+        for &(a, b) in pieces {
+            match lane.queue(cards_own, Some(LANE_BLOCK), start, a, b, &mut made, None) {
+                Ok(()) => {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                Err(want) => {
+                    wanted = Some((want, a));
+                    break;
+                }
+            }
+        }
+        let passed = wanted.as_ref().map_or(block_to, |w| w.1) - at;
+        if kept < passed {
+            if !refused {
+                count(REFUSED, 1);
+                refused = true;
+            }
+            count(REFUSED + 1, (passed - kept) as u64);
+        }
+        drop(guard);
+        let held_for = held.elapsed();
+        count(HELD_US, held_for.as_micros() as u64);
+        LOCK_TIMES[1].fetch_add(held_for.as_nanos() as u64, Ordering::Relaxed);
+        // Made for a range that came out otherwise: dropped unlocked.
+        drop(made.take());
+        match wanted {
+            None => at = block_to,
+            Some((want, a)) => {
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        return;
+                    }
+                }
+                at = a;
+            }
+        }
+    }
+}
+
+/// How many of the copies queued last a range may join ([`Lane::join`]).
 const JOIN_BACK: usize = 16;
 
 /// How small a range is for its piece to keep room below and after it, and
-/// that room in gaps on each side ([`Feed::join_to`]): with a gap of 256, 1 KB.
+/// that room in gaps on each side ([`Lane::join_to`]): with a gap of 256, 1 KB.
 const JOIN_HEAD_FOR: u64 = 4096;
 const JOIN_HEAD_GAPS: u64 = 4;
 
-/// Why a range did not join the copy before it ([`Feed::join`]), counted.
+/// Why a range did not join the copy before it ([`Lane::join`]), counted.
 #[derive(Clone, Copy)]
 enum Miss {
     /// Nothing queued since the last send.
@@ -534,7 +752,7 @@ pub(crate) fn join_misses() -> [u64; 6] {
 }
 
 /// `LARP_FEED_JOIN=<bytes>` (1 to 4096): the most bytes between a range and
-/// the copy queued before it for the two to go up as one ([`Feed::join`]).
+/// the copy queued before it for the two to go up as one ([`Lane::join`]).
 /// Not given, 0 or not a number: off.
 fn join_gap() -> Option<u64> {
     static GAP: OnceLock<Option<u64>> = OnceLock::new();
@@ -551,7 +769,7 @@ fn parse_join_gap(value: Option<&str>) -> Option<u64> {
     value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n > 0).map(|n| n.min(4096))
 }
 
-/// Ranges joined to a copy queued before them after its end ([`Feed::join`]),
+/// Ranges joined to a copy queued before them after its end ([`Lane::join`]),
 /// the gap bytes that went up with them, ranges that began inside it, ranges
 /// joined below it, and of all these those joined to a copy other than the
 /// one queued last, since the start.
@@ -618,6 +836,16 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // The lanes open before the range is known: an announcement that
+        // finds it goes to them ([`written_in_lanes`]), and the first fill,
+        // queued on the feed's own lane, goes up before theirs ([`drain`]).
+        if let Some(n) = lanes() {
+            for lane in &LANES[..n] {
+                let mut lane = lock_lane(lane);
+                lane.heap = Some((start, end));
+                lane.cards_own = feed.cards_own.clone();
+            }
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -712,6 +940,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let _timed = Announcing::new();
+    if stop != 0 {
+        if let Some(n) = lanes() {
+            written_in_lanes(address.max(start), end.min(stop), start, event, n);
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -817,7 +1051,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if let Some(n) = lanes() {
+        for lane in &LANES[..n] {
+            lock_lane(lane).cards_own = joined.clone();
+        }
+    }
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1874,16 +2114,7 @@ pub(crate) fn queued() -> bool {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
-    };
+    let (queued, buffer) = drain(number)?;
     if queued.is_empty() {
         return None;
     }
@@ -1898,16 +2129,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
+    let Some((queued, buffer)) = drain(number) else { return };
     if queued.is_empty() {
         return;
     }
@@ -1946,6 +2168,16 @@ mod join_tests {
         assert_eq!(parse_join_gap(Some("on")), None);
         assert_eq!(parse_join_gap(Some(" 256 ")), Some(256));
         assert_eq!(parse_join_gap(Some("100000")), Some(4096));
+    }
+
+    #[test]
+    fn lanes_are_off_unless_at_least_two_and_capped() {
+        assert_eq!(parse_lanes(None), None);
+        assert_eq!(parse_lanes(Some("0")), None);
+        assert_eq!(parse_lanes(Some("1")), None);
+        assert_eq!(parse_lanes(Some("on")), None);
+        assert_eq!(parse_lanes(Some(" 8 ")), Some(8));
+        assert_eq!(parse_lanes(Some("64")), Some(LANES_MOST));
     }
 
     #[test]

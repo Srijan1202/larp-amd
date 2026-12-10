@@ -4,7 +4,7 @@
 //! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
 //! is cut from again once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
-//! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
+//! a quarter of an arena is an upload buffer of its own, which the
 //! caller retires once its copy is on a queue.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
@@ -28,10 +28,12 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
+/// Bytes of an upload arena, unless a user asks for others
+/// ([`Staging::with_arena`]).
 const ARENA: u64 = 16 << 20;
-/// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// An upload of more than this share of an arena (a quarter: 4 MiB of
+/// [`ARENA`]) gets a buffer of its own.
+const ARENA_PIECE_SHARE: u64 = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -67,6 +69,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Bytes of each of its arenas.
+    arena: u64,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -78,21 +82,32 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging::with_arena(name, made, ARENA)
+    }
+
+    /// [`Staging::new`] with arenas of `arena` bytes: for a user with many
+    /// stagings (the fed heap's lanes, `crate::heapfeed`).
+    pub(crate) const fn with_arena(name: &'static str, made: fn(bool, u64), arena: u64) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name, made, arena }
+    }
+
+    /// An upload of more than this gets a buffer of its own.
+    fn piece_most(&self) -> u64 {
+        self.arena / ARENA_PIECE_SHARE
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
+    /// over a quarter of an arena. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        let (name, made, arena) = (self.name, self.made, self.arena);
+        let want = |own| Want { len, own, name, made, arena };
+        if len > self.piece_most() {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > self.arena) {
             let finished = crate::host::finished();
             let current = self.current;
             let free = self
@@ -114,7 +129,7 @@ impl Staging {
     /// to the arenas, becomes the current one if that has no room for the
     /// piece, and the piece is cut from the current one. `Err(made)`, with
     /// nothing changed, where `made` cannot hold the piece (an arena for a
-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
+    /// piece over a quarter of an arena, a buffer of its own shorter than
     /// `len`): never for the `len` of the [`Want`] it was made for. The
     /// caller drops it with its lock let go.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
@@ -124,12 +139,12 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > self.piece_most() || made.len != self.arena {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
         let piece = len.max(1).next_multiple_of(16);
-        if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
+        if self.current.is_none_or(|i| self.arenas[i].used + piece > self.arena) {
             self.current = Some(self.arenas.len() - 1);
         }
         Ok(self.cut_current(piece))
@@ -157,7 +172,7 @@ impl Staging {
         let at = a.used;
         a.used += piece;
         a.waiting += 1;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (its bytes).
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
@@ -177,11 +192,11 @@ impl Staging {
             return None;
         }
         let used = (end + extra).max(1).next_multiple_of(16);
-        if used > ARENA {
+        if used > self.arena {
             return None;
         }
         a.used = used;
-        // SAFETY: inside the arena's mapping (`used` <= `ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`used` <= its bytes).
         Some(unsafe { a.data.add(end as usize) })
     }
 
@@ -216,6 +231,8 @@ pub(crate) struct Want {
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
+    /// The bytes of an arena of the staging that wants it.
+    arena: u64,
 }
 
 impl Want {
@@ -223,7 +240,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = if self.own { self.len } else { self.arena };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;

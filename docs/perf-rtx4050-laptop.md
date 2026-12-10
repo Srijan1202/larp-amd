@@ -216,9 +216,22 @@ The default is one worker per logical core (12), on top of 8 recording threads.
 | feed join v4 (12 workers) | 11.1–11.8 | 9.1–10.3 | 21.6–22.3 | 85–89 | 18.4–19.0 | 7,550 |
 | 6 workers | **12.0** | **10.6** | **23.8** | **83.1** | **16.5** | **8,080** |
 | 4 workers | **12.7** | **10.8** | **24.9** | **78.2** | **16.2** | 7,192 |
+| 4 workers + `LARP_PIPELINE_BACKGROUND_THREADS=1` | 12.4 | 10.5 | 24.3 | 80.5 | 17.1 | 7,502 |
 
 - **6 was better on every measure in a heavier scene**, and with the decoded-result store emptied before it (its BCPack results were being made again).
 - **4 was better again**, in a somewhat lighter scene and a shorter session (3.2 min in the world). Kept. `LARP_PIPELINE_BACKGROUND_THREADS=1` (default 2) is tested next: the background compiles after the hold cost ~2 fps while they run.
+- **One background compile thread was even** (a slightly heavier scene). Kept.
+
+### The feed's lock (`LARP_COPY_STATS`, 2026-12-11)
+
+Measured on the title's threads, per frame, over a 5.5 min session:
+
+| Announcements | Time in them | Waiting for the lock | Holding it |
+|---|---|---|---|
+| ~10,000 | ~57 ms | **~40 ms** | ~15 ms |
+
+- Holding is ~1.5 µs a section, waiting ~4 µs: eight threads queue on one lock, and a waiter that sleeps pays for being woken.
+- **`LARP_FEED_LANES=8`** deals the heap's 64 KiB blocks to 8 lanes, each with its own lock, queue and 4 MiB upload arenas. All copies of a byte stay in one lane and keep their order; the first fill goes up before every lane.
 
 ## Expectations
 
