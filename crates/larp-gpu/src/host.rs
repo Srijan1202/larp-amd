@@ -555,7 +555,7 @@ mod copy_runs_tests {
 /// joining copies adjacent on both sides), those that would join if gaps of
 /// up to 256 bytes on the destination side were allowed, and the time of the
 /// recording, the `Close` and the `ExecuteCommandLists`. Measures only.
-fn copy_stats_on() -> bool {
+pub(crate) fn copy_stats_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_COPY_STATS").is_some_and(|v| v == "1");

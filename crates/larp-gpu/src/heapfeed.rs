@@ -705,6 +705,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    let _timed = Announcing::new();
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -712,8 +713,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     loop {
+        let asked = std::time::Instant::now();
         let mut feed = feed();
         let held = std::time::Instant::now();
+        LOCK_TIMES[0].fetch_add((held - asked).as_nanos() as u64, Ordering::Relaxed);
+        LOCK_TIMES[2].fetch_add(1, Ordering::Relaxed);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -756,7 +760,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let held_for = held.elapsed();
+        count(HELD_US, held_for.as_micros() as u64);
+        LOCK_TIMES[1].fetch_add(held_for.as_nanos() as u64, Ordering::Relaxed);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1682,6 +1688,28 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Announcements' time on the title's threads, since the last line:
+/// nanoseconds waiting for the feed's lock, nanoseconds holding it, lock
+/// sections, nanoseconds in [`written`] in all (past its no-lock returns),
+/// announcements. For `LARP_COPY_STATS` ([`line`]).
+static LOCK_TIMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`written`]'s time and count into [`LOCK_TIMES`], at every return.
+struct Announcing(std::time::Instant);
+
+impl Announcing {
+    fn new() -> Announcing {
+        Announcing(std::time::Instant::now())
+    }
+}
+
+impl Drop for Announcing {
+    fn drop(&mut self) {
+        LOCK_TIMES[3].fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LOCK_TIMES[4].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// For the frame line, when the heap is fed: per frame, the copies queued
 /// and their megabytes by [`Event`], the ranges refused and dropped, and
 /// the microseconds announcements held the feed's lock. (What the copy
@@ -1689,8 +1717,21 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let times: [u64; 5] = std::array::from_fn(|i| LOCK_TIMES[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
+    }
+    if crate::host::copy_stats_on() && times[4] > 0 {
+        let ms = |ns: u64| ns as f64 / 1e6 / frames;
+        tracing::info!(
+            "the fed graphics heap per frame (LARP_COPY_STATS): {:.0} announcements, {:.2} ms in them on the title's \
+             threads, of which {:.2} ms waiting for the feed's lock and {:.2} ms holding it ({:.0} lock sections)",
+            times[4] as f64 / frames,
+            ms(times[3]),
+            ms(times[0]),
+            ms(times[1]),
+            times[2] as f64 / frames,
+        );
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
